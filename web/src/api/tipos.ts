@@ -550,8 +550,10 @@ export interface LinhaExtrato {
   descricao: string;
   documento: string | null;
   status: StatusLinhaExtrato;
-  movimentacaoId: string | null;
-  movimentacao: Movimentacao | null;
+  /** Movimentações do sistema ligadas à linha: uma, ou várias quando uma transferência paga várias contas. */
+  movimentacoes: Movimentacao[];
+  /** Quanto da linha ainda não tem movimentação no sistema (0 quando conciliada). */
+  restante: number;
   sugestoes: Movimentacao[];
   contasSugeridas: ContaSugerida[];
 }

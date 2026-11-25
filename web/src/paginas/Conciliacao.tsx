@@ -1,4 +1,5 @@
 import {
+  ActionIcon,
   Alert,
   Badge,
   Button,
@@ -19,7 +20,7 @@ import {
 } from '@mantine/core';
 import { useForm } from '@mantine/form';
 import { notifications } from '@mantine/notifications';
-import { IconFileImport, IconWand } from '@tabler/icons-react';
+import { IconFileImport, IconTrash, IconWand } from '@tabler/icons-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import dayjs from 'dayjs';
 import { useRef, useState } from 'react';
@@ -141,6 +142,20 @@ function FormAvulsa({ linha, aoFechar }: { linha: LinhaExtrato; aoFechar: () => 
   );
 }
 
+/** Conta escolhida no formulário de baixa e a parte da linha do banco que vai para ela. */
+interface Parte {
+  contaId: string;
+  valor: number | '';
+  quitar: boolean;
+  multa: number | '';
+}
+
+const centavos = (v: number) => Math.round(v * 100);
+
+/**
+ * Baixa uma ou várias contas com a linha do banco: um cliente pode pagar vários serviços numa só transferência.
+ * Cada conta recebe a sua parte, e as partes precisam somar o que falta conciliar da linha.
+ */
 function FormBaixa({ linha, contaInicial, aoFechar }: { linha: LinhaExtrato; contaInicial: string | null; aoFechar: () => void }) {
   const invalidar = useInvalidar();
   const entrada = linha.tipo === 'ENTRADA';
@@ -150,22 +165,70 @@ function FormBaixa({ linha, contaInicial, aoFechar }: { linha: LinhaExtrato; con
     queryFn: () => api.get<ContaFinanceira[]>(rota),
   });
   const abertas = (contas.data ?? []).filter((c) => c.status === 'ABERTA' || c.status === 'PARCIAL');
-  const [contaId, setContaId] = useState<string | null>(contaInicial);
-  const [quitar, setQuitar] = useState(false);
-  const [multa, setMulta] = useState<number | ''>('');
-  const conta = abertas.find((c) => c.id === contaId);
-  const diferenca = conta ? Math.round((linha.valor - conta.saldo) * 100) / 100 : 0;
+  const porId = new Map(abertas.map((c) => [c.id, c]));
+  const pessoa = (c: ContaFinanceira) => (c.cliente ?? c.fornecedor)?.nome ?? '';
 
+  const [partes, setPartes] = useState<Parte[]>([]);
+  const [inicial, setInicial] = useState(contaInicial);
+  const somaCentavos = partes.reduce((s, p) => s + centavos(Number(p.valor || 0)), 0);
+  const faltaCentavos = centavos(linha.restante) - somaCentavos;
+
+  /** Nova conta entra com o saldo dela, limitado ao que ainda falta distribuir. */
+  const adicionar = (ids: string[]) =>
+    setPartes((atuais) => {
+      let falta = centavos(linha.restante) - atuais.reduce((s, p) => s + centavos(Number(p.valor || 0)), 0);
+      const novas = ids
+        .filter((id) => porId.has(id) && !atuais.some((p) => p.contaId === id))
+        .map((id) => {
+          const saldo = centavos(porId.get(id)!.saldo);
+          const parte = falta > 0 ? Math.min(saldo, falta) : saldo;
+          falta -= parte;
+          return { contaId: id, valor: parte / 100, quitar: false, multa: '' as const };
+        });
+      return [...atuais, ...novas];
+    });
+  const alterar = (contaId: string, mudanca: Partial<Parte>) =>
+    setPartes((atuais) => atuais.map((p) => (p.contaId === contaId ? { ...p, ...mudanca } : p)));
+
+  // A conta sugerida na linha já chega escolhida quando a lista carrega.
+  if (inicial && porId.has(inicial)) {
+    setInicial(null);
+    adicionar([inicial]);
+  }
+
+  // Outras contas em aberto da mesma pessoa das já escolhidas: o caso típico de vários serviços pagos juntos.
+  const pessoasEscolhidas = new Set(partes.map((p) => porId.get(p.contaId)).filter(Boolean).map((c) => pessoa(c!)));
+  const mesmaPessoa = abertas.filter((c) => pessoasEscolhidas.has(pessoa(c)) && !partes.some((p) => p.contaId === c.id));
+  const faltando = faltaCentavos / 100;
+  const opcoes = abertas
+    .filter((c) => !partes.some((p) => p.contaId === c.id))
+    .sort(
+      (x, y) =>
+        Number(pessoasEscolhidas.has(pessoa(y))) - Number(pessoasEscolhidas.has(pessoa(x))) ||
+        Math.abs(x.saldo - faltando) - Math.abs(y.saldo - faltando),
+    )
+    .map((c) => ({
+      value: c.id,
+      label: `${c.descricao} · ${pessoa(c)} · vence ${data(c.dataVencimento)} · saldo ${moeda(c.saldo)}`,
+    }));
+
+  const invalida = partes.some((p) => p.valor === '' || Number(p.valor) <= 0);
   const baixar = useMutation({
     mutationFn: () =>
-      api.post(`/conciliacao/linhas/${linha.id}/baixa`, {
-        contaId,
-        quitarComDesconto: quitar || undefined,
-        multa: multa === '' ? undefined : Number(multa),
+      api.post(`/conciliacao/linhas/${linha.id}/baixas`, {
+        contas: partes.map((p) => ({
+          contaId: p.contaId,
+          valor: Number(p.valor),
+          quitarComDesconto: p.quitar || undefined,
+          multa: p.multa === '' ? undefined : Number(p.multa),
+        })),
       }),
     onSuccess: () => {
       invalidar();
-      avisarSucesso(entrada ? 'Recebimento registrado e conciliado' : 'Pagamento registrado e conciliado');
+      const n = partes.length;
+      avisarSucesso(
+        `${entrada ? 'Recebimento' : 'Pagamento'} de ${n} conta${n > 1 ? 's' : ''} registrado e conciliado`,
+      );
       aoFechar();
     },
     onError: avisarErro,
@@ -175,48 +238,118 @@ function FormBaixa({ linha, contaInicial, aoFechar }: { linha: LinhaExtrato; con
     <Stack>
       <Text size="sm">
         {data(linha.data)} · <b>{valorComSinal(linha)}</b> · {linha.descricao}
+        {linha.restante !== linha.valor && (
+          <Text span size="sm" c="dimmed">
+            {' '}
+            · falta conciliar <b>{moeda(linha.restante)}</b>
+          </Text>
+        )}
       </Text>
+
+      {partes.length > 0 && (
+        <Stack gap="xs">
+          {partes.map((p) => {
+            const conta = porId.get(p.contaId);
+            if (!conta) return null;
+            const diferenca = (centavos(Number(p.valor || 0)) - centavos(conta.saldo)) / 100;
+            return (
+              <Card key={p.contaId} withBorder padding="xs">
+                <Group justify="space-between" wrap="nowrap" align="flex-start">
+                  <div style={{ minWidth: 0 }}>
+                    <Text size="sm" fw={500} lineClamp={1}>
+                      {conta.descricao}
+                    </Text>
+                    <Text size="xs" c="dimmed">
+                      {pessoa(conta)} · vence {data(conta.dataVencimento)} · saldo {moeda(conta.saldo)}
+                    </Text>
+                  </div>
+                  <Group gap="xs" wrap="nowrap">
+                    <CampoMoeda
+                      w={140}
+                      size="xs"
+                      aria-label={`Valor para ${conta.descricao}`}
+                      value={p.valor}
+                      onChange={(v) => alterar(p.contaId, { valor: v === '' ? '' : Number(v), quitar: false, multa: '' })}
+                    />
+                    <ActionIcon
+                      variant="subtle"
+                      color="gray"
+                      aria-label={`Tirar ${conta.descricao}`}
+                      onClick={() => setPartes((atuais) => atuais.filter((x) => x.contaId !== p.contaId))}
+                    >
+                      <IconTrash size={16} />
+                    </ActionIcon>
+                  </Group>
+                </Group>
+                {p.valor !== '' && diferenca > 0 && (
+                  <Group gap="xs" mt={6} align="flex-end">
+                    <Text size="xs" c="blue.7" style={{ flex: 1 }}>
+                      {moeda(diferenca)} acima do saldo: entra como juros{entrada ? ' recebidos' : ' pagos'}. Se parte for multa, informe:
+                    </Text>
+                    <CampoMoeda
+                      w={140}
+                      size="xs"
+                      aria-label="Multa"
+                      placeholder="Multa"
+                      value={p.multa}
+                      onChange={(v) => alterar(p.contaId, { multa: v === '' ? '' : Number(v) })}
+                    />
+                  </Group>
+                )}
+                {p.valor !== '' && Number(p.valor) > 0 && diferenca < 0 && (
+                  <Checkbox
+                    mt={6}
+                    size="xs"
+                    checked={p.quitar}
+                    onChange={(e) => alterar(p.contaId, { quitar: e.currentTarget.checked })}
+                    label={`Quitar com desconto de ${moeda(-diferenca)} (sem marcar, fica parcial e sobra ${moeda(-diferenca)} em aberto)`}
+                  />
+                )}
+              </Card>
+            );
+          })}
+        </Stack>
+      )}
+
       <Select
-        label={entrada ? 'Conta a receber' : 'Conta a pagar'}
+        label={partes.length === 0 ? (entrada ? 'Conta a receber' : 'Conta a pagar') : 'Adicionar outra conta paga nesta mesma transferência'}
         placeholder={contas.isPending ? 'Carregando…' : 'Busque pela descrição ou pelo nome'}
-        data={abertas
-          .sort((x, y) => Math.abs(x.saldo - linha.valor) - Math.abs(y.saldo - linha.valor))
-          .map((c) => ({
-            value: c.id,
-            label: `${c.descricao} · ${(c.cliente ?? c.fornecedor)?.nome ?? ''} · vence ${data(c.dataVencimento)} · saldo ${moeda(c.saldo)}`,
-          }))}
+        data={opcoes}
         searchable
-        value={contaId}
-        onChange={(v) => {
-          setContaId(v);
-          setQuitar(false);
-          setMulta('');
-        }}
+        value={null}
+        onChange={(v) => v && adicionar([v])}
         nothingFoundMessage="Nenhuma conta em aberto"
         comboboxProps={{ width: 'target' }}
       />
-      {conta && diferenca > 0 && (
-        <Alert color="blue" p="xs">
+      {mesmaPessoa.length > 0 && (
+        <Button
+          variant="light"
+          size="xs"
+          style={{ alignSelf: 'flex-start' }}
+          onClick={() => adicionar(mesmaPessoa.sort((x, y) => x.dataVencimento.localeCompare(y.dataVencimento)).map((c) => c.id))}
+        >
+          Adicionar as outras {mesmaPessoa.length} conta{mesmaPessoa.length > 1 ? 's' : ''} em aberto de {[...pessoasEscolhidas].join(', ')}
+        </Button>
+      )}
+
+      {partes.length > 0 && (
+        <Alert color={faltaCentavos === 0 ? 'teal' : 'yellow'} p="xs">
           <Text size="sm">
-            O banco mostra {moeda(diferenca)} a mais que o saldo da conta: a diferença entra como juros
-            {entrada ? ' recebidos' : ' pagos'}. Se parte for multa, informe:
+            {partes.length} conta{partes.length > 1 ? 's' : ''} somando <b>{moeda(somaCentavos / 100)}</b> de {moeda(linha.restante)}
+            {faltaCentavos > 0 && <> · falta distribuir <b>{moeda(faltaCentavos / 100)}</b></>}
+            {faltaCentavos < 0 && <> · <b>{moeda(-faltaCentavos / 100)}</b> a mais que o banco</>}
+            {faltaCentavos === 0 && <> · bateu</>}
           </Text>
-          <CampoMoeda mt="xs" w={180} label="Multa" value={multa} onChange={(v) => setMulta(v === '' ? '' : Number(v))} />
         </Alert>
       )}
-      {conta && diferenca < 0 && (
-        <Checkbox
-          checked={quitar}
-          onChange={(e) => setQuitar(e.currentTarget.checked)}
-          label={`Quitar a conta com desconto de ${moeda(-diferenca)} (sem marcar, fica pagamento parcial e sobra ${moeda(-diferenca)} em aberto)`}
-        />
-      )}
+
       <Group justify="flex-end">
         <Button variant="default" onClick={aoFechar}>
           Cancelar
         </Button>
-        <Button disabled={!contaId} loading={baixar.isPending} onClick={() => baixar.mutate()}>
+        <Button disabled={partes.length === 0 || faltaCentavos !== 0 || invalida} loading={baixar.isPending} onClick={() => baixar.mutate()}>
           {entrada ? 'Registrar recebimento' : 'Registrar pagamento'}
+          {partes.length > 1 ? ` (${partes.length} contas)` : ''}
         </Button>
       </Group>
     </Stack>
@@ -235,16 +368,25 @@ function LadoSistema({
   aoConciliar: (movId: string) => void;
   aoBaixar: (contaId: string) => void;
 }) {
-  if (linha.status === 'CONCILIADA' && linha.movimentacao) {
-    return (
-      <Text size="sm">
-        {linha.movimentacao.descricao}
-        <Text span size="xs" c="dimmed" ml={6}>
-          {data(linha.movimentacao.data)}
-        </Text>
+  const ligadas = linha.movimentacoes.map((m) => (
+    <Text key={m.id} size="sm" lineClamp={1}>
+      {m.descricao}
+      <Text span size="xs" c="dimmed" ml={6}>
+        {data(m.data)}
+        {linha.movimentacoes.length > 1 && ` · ${moeda(m.valor)}`}
       </Text>
-    );
-  }
+    </Text>
+  ));
+  if (linha.status === 'CONCILIADA') return <Stack gap={2}>{ligadas}</Stack>;
+  const parcial =
+    linha.movimentacoes.length > 0 ? (
+      <>
+        {ligadas}
+        <Text size="xs" c="orange.8" fw={500}>
+          Falta conciliar {moeda(linha.restante)}
+        </Text>
+      </>
+    ) : null;
   if (linha.status === 'IGNORADA')
     return (
       <Text size="sm" c="dimmed">
@@ -253,13 +395,17 @@ function LadoSistema({
     );
   if (linha.sugestoes.length === 0 && linha.contasSugeridas.length === 0) {
     return (
-      <Text size="sm" c="dimmed">
-        Nada com este valor no sistema
-      </Text>
+      <Stack gap={2}>
+        {parcial}
+        <Text size="sm" c="dimmed">
+          {parcial ? 'Nada com o valor que falta no sistema' : 'Nada com este valor no sistema'}
+        </Text>
+      </Stack>
     );
   }
   return (
     <Stack gap={4}>
+      {parcial}
       {linha.sugestoes.slice(0, 2).map((s) => (
         <Group key={s.id} gap="xs" wrap="nowrap">
           <Text size="sm" lineClamp={1}>
@@ -581,14 +727,15 @@ export function Conciliacao() {
                                 rotulo={l.descricao}
                                 itens={[
                                   l.status === 'PENDENTE' && {
-                                    texto: l.tipo === 'ENTRADA' ? 'Receber conta em aberto…' : 'Pagar conta em aberto…',
+                                    texto: l.tipo === 'ENTRADA' ? 'Receber conta(s) em aberto…' : 'Pagar conta(s) em aberto…',
                                     aoClicar: () => setBaixa({ linha: l, contaId: null }),
                                   },
                                   l.status === 'PENDENTE' && {
                                     texto: 'Lançar como avulso (tarifa, rendimento)…',
                                     aoClicar: () => setAvulsa(l),
                                   },
-                                  l.status === 'PENDENTE' && {
+                                  l.status === 'PENDENTE' &&
+                                    l.movimentacoes.length === 0 && {
                                     texto: 'Ignorar',
                                     aoClicar: () =>
                                       acao.mutate({
@@ -596,7 +743,7 @@ export function Conciliacao() {
                                         tipo: 'ignorar',
                                       }),
                                   },
-                                  l.status !== 'PENDENTE' && {
+                                  (l.status !== 'PENDENTE' || l.movimentacoes.length > 0) && {
                                     texto: 'Desfazer',
                                     aoClicar: () =>
                                       acao.mutate({
@@ -652,7 +799,7 @@ export function Conciliacao() {
       <Modal
         opened={baixa !== null}
         onClose={() => setBaixa(null)}
-        title={baixa?.linha.tipo === 'ENTRADA' ? 'Receber conta em aberto' : 'Pagar conta em aberto'}
+        title={baixa?.linha.tipo === 'ENTRADA' ? 'Receber contas em aberto' : 'Pagar contas em aberto'}
         size="xl"
       >
         {baixa && <FormBaixa linha={baixa.linha} contaInicial={baixa.contaId} aoFechar={() => setBaixa(null)} />}

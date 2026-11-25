@@ -4,7 +4,7 @@ import { Perfis, SessaoAtual } from '../auth/auth.decorators';
 import { Sessao } from '../auth/sessao';
 import { Perfil } from '../usuarios/perfil.enum';
 import { ConciliacaoService } from './conciliacao.service';
-import { BaixarContaDto, ConciliarLinhaDto, LancarAvulsaDto } from './dto/acoes-linha.dto';
+import { BaixarContaDto, BaixarContasDto, ConciliarLinhaDto, LancarAvulsaDto } from './dto/acoes-linha.dto';
 import { FiltroConciliacaoDto } from './dto/filtro-conciliacao.dto';
 import { ImportarOfxDto } from './dto/importar-ofx.dto';
 
@@ -46,7 +46,7 @@ export class ConciliacaoController {
     return this.service.conciliar(sessao.empresaId, id, dto);
   }
 
-  /** Desfaz a conciliação (ou o "ignorar"); a movimentação do sistema continua existindo. */
+  /** Desfaz a conciliação (ou o "ignorar"); as movimentações do sistema continuam existindo. */
   @Delete('linhas/:id/conciliacao')
   @Perfis(...ESCREVEM)
   desfazer(@SessaoAtual() sessao: Sessao, @Param('id', ParseUUIDPipe) id: string) {
@@ -72,5 +72,12 @@ export class ConciliacaoController {
   @Perfis(...ESCREVEM)
   baixarConta(@SessaoAtual() sessao: Sessao, @Param('id', ParseUUIDPipe) id: string, @Body() dto: BaixarContaDto) {
     return this.service.baixarConta(sessao.empresaId, id, dto);
+  }
+
+  /** Baixa várias contas com uma só linha do banco (vários serviços pagos numa transferência), e concilia. */
+  @Post('linhas/:id/baixas')
+  @Perfis(...ESCREVEM)
+  baixarContas(@SessaoAtual() sessao: Sessao, @Param('id', ParseUUIDPipe) id: string, @Body() dto: BaixarContasDto) {
+    return this.service.baixarContas(sessao.empresaId, id, dto);
   }
 }

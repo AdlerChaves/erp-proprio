@@ -208,7 +208,7 @@ describe('Conciliação bancária', () => {
     const { body } = await api(app, a.token)
       .post(`/conciliacao/linhas/${l.id}/avulsa`, { planoContaId: plano['2.06.01'], descricao: 'Tarifa bancária' })
       .expect(201);
-    expect(body).toMatchObject({ status: 'CONCILIADA', movimentacao: { tipo: 'SAIDA', valor: 12.9, descricao: 'Tarifa bancária', data: '2026-10-05', planoContaId: plano['2.06.01'] } });
+    expect(body).toMatchObject({ status: 'CONCILIADA', restante: 0, movimentacoes: [{ tipo: 'SAIDA', valor: 12.9, descricao: 'Tarifa bancária', data: '2026-10-05', planoContaId: plano['2.06.01'] }] });
 
     await api(app, a.token).delete(`/conciliacao/linhas/${l.id}/conciliacao`).expect(200);
     expect(linha(await painel(), 'TARIFA').status).toBe('PENDENTE');
@@ -269,6 +269,79 @@ describe('Conciliação bancária', () => {
     const baixa = (await api(app, a.token).get(`/contas-receber/${conta}`).expect(200)).body.baixas[0];
     await api(app, a.token).delete(`/contas-receber/${conta}/baixas/${baixa.id}`).expect(200);
     expect(linha(await painel(), 'PIX').status).toBe('PENDENTE');
+  });
+
+  it('uma transferência paga várias contas do mesmo cliente; cada uma recebe a sua parte', async () => {
+    const servicoA = await receber(1000, '2026-10-10');
+    const servicoB = await receber(500, '2026-10-12');
+    const servicoC = await receber(300, '2026-10-15');
+    await importar([{ data: '2026-10-14', valor: '1810.00', memo: 'TED CLIENTE VARIOS' }]).expect(201);
+    const l = linha(await painel(), 'VARIOS');
+
+    // As partes precisam somar o valor da linha; a mesma conta não entra duas vezes.
+    const rota = `/conciliacao/linhas/${l.id}/baixas`;
+    await api(app, a.token).post(rota, { contas: [{ contaId: servicoA, valor: 1000 }, { contaId: servicoB, valor: 500 }] }).expect(400);
+    await api(app, a.token).post(rota, { contas: [{ contaId: servicoA, valor: 1000 }, { contaId: servicoA, valor: 810 }] }).expect(400);
+    await api(app, a.token).post(rota, { contas: [] }).expect(400);
+
+    // A e C: o saldo exato; B: R$ 10 a mais, que viram juros.
+    const { body } = await api(app, a.token)
+      .post(rota, {
+        contas: [
+          { contaId: servicoA, valor: 1000 },
+          { contaId: servicoB, valor: 510 },
+          { contaId: servicoC, valor: 300 },
+        ],
+      })
+      .expect(201);
+    expect(body).toMatchObject({ status: 'CONCILIADA', restante: 0 });
+    expect(body.movimentacoes).toHaveLength(3);
+
+    const contaB = (await api(app, a.token).get(`/contas-receber/${servicoB}`).expect(200)).body;
+    expect(contaB).toMatchObject({ status: 'PAGA', saldo: 0 });
+    expect(contaB.baixas[0]).toMatchObject({ valor: 500, juros: 10, valorTotal: 510, data: '2026-10-14' });
+    for (const id of [servicoA, servicoC]) expect((await api(app, a.token).get(`/contas-receber/${id}`).expect(200)).body.status).toBe('PAGA');
+    expect((await painel()).resumo).toEqual({ pendentes: 0, conciliadas: 1, ignoradas: 0 });
+  });
+
+  it('várias contas: se uma não aceita baixa, nenhuma entra; parte menor que o saldo fica parcial', async () => {
+    const aberta = await receber(400);
+    const paga = await receber(200);
+    await baixarReceber(paga, '2026-10-05');
+    await importar([{ data: '2026-10-14', valor: '500.00', memo: 'PIX DOIS SERVICOS' }]).expect(201);
+    const rota = `/conciliacao/linhas/${linha(await painel(), 'DOIS').id}/baixas`;
+
+    await api(app, a.token).post(rota, { contas: [{ contaId: aberta, valor: 300 }, { contaId: paga, valor: 200 }] }).expect(400);
+    expect((await api(app, a.token).get(`/contas-receber/${aberta}`).expect(200)).body).toMatchObject({ status: 'ABERTA', baixas: [] });
+
+    const outra = await receber(250);
+    await api(app, a.token).post(rota, { contas: [{ contaId: aberta, valor: 250 }, { contaId: outra, valor: 250 }] }).expect(201);
+    expect((await api(app, a.token).get(`/contas-receber/${aberta}`).expect(200)).body).toMatchObject({ status: 'PARCIAL', saldo: 150 });
+  });
+
+  it('estornar uma das baixas deixa a linha pendente só pelo que falta; desfazer solta todas', async () => {
+    const um = await receber(600);
+    const dois = await receber(400);
+    await importar([{ data: '2026-10-10', valor: '1000.00', memo: 'TED' }]).expect(201);
+    const id = linha(await painel(), 'TED').id;
+    await api(app, a.token)
+      .post(`/conciliacao/linhas/${id}/baixas`, { contas: [{ contaId: um, valor: 600 }, { contaId: dois, valor: 400 }] })
+      .expect(201);
+
+    const baixa = (await api(app, a.token).get(`/contas-receber/${dois}`).expect(200)).body.baixas[0];
+    await api(app, a.token).delete(`/contas-receber/${dois}/baixas/${baixa.id}`).expect(200);
+    let l = (await painel()).linhas.find((x: { id: string }) => x.id === id);
+    expect(l).toMatchObject({ status: 'PENDENTE', restante: 400 });
+    // A sugestão de conta passa a olhar o que falta, e a baixa simples usa esse valor.
+    expect(l.contasSugeridas.map((c: { id: string }) => c.id)).toEqual([dois]);
+    await api(app, a.token).post(`/conciliacao/linhas/${id}/baixa`, { contaId: dois }).expect(201);
+    l = (await painel()).linhas.find((x: { id: string }) => x.id === id);
+    expect(l).toMatchObject({ status: 'CONCILIADA', restante: 0 });
+
+    await api(app, a.token).delete(`/conciliacao/linhas/${id}/conciliacao`).expect(200);
+    l = (await painel()).linhas.find((x: { id: string }) => x.id === id);
+    expect(l).toMatchObject({ status: 'PENDENTE', restante: 1000, movimentacoes: [] });
+    expect((await painel()).semPar).toHaveLength(2);
   });
 
   it('ignorar tira a linha das pendentes', async () => {

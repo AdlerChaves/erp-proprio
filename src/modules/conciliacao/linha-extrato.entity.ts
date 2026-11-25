@@ -1,4 +1,4 @@
-import { Check, Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, PrimaryGeneratedColumn } from 'typeorm';
+import { Check, Column, CreateDateColumn, Entity, Index, JoinColumn, ManyToOne, OneToMany, PrimaryGeneratedColumn } from 'typeorm';
 import { decimalTransformer } from '../../common/decimal.transformer';
 import { ContaBancaria } from '../contas-bancarias/conta-bancaria.entity';
 import { Empresa } from '../empresas/empresa.entity';
@@ -6,13 +6,13 @@ import { MovimentacaoBancaria, TipoMovimentacao } from '../movimentacoes/movimen
 import { ImportacaoExtrato } from './importacao-extrato.entity';
 
 /**
- * Transação do extrato do banco. Conciliada quando aponta para a movimentação do sistema que a explica;
- * se essa movimentação for removida (estorno de baixa, por exemplo), a linha volta a ficar pendente.
+ * Transação do extrato do banco. Conciliada quando as movimentações do sistema ligadas a ela somam o seu valor
+ * (uma só, ou várias quando um cliente paga vários serviços numa transferência). Se uma delas for removida
+ * (estorno de baixa, por exemplo), a linha volta a ficar pendente pelo que falta.
  */
 @Entity('linhas_extrato')
 @Check('CHK_linhas_extrato_valor', '"valor" > 0')
 @Index('UQ_linhas_extrato_conta_chave', ['contaBancariaId', 'chave'], { unique: true })
-@Index('UQ_linhas_extrato_movimentacao', ['movimentacaoId'], { unique: true })
 @Index('IDX_linhas_extrato_conta_data', ['contaBancariaId', 'data'])
 @Index('IDX_linhas_extrato_importacao', ['importacaoId'])
 export class LinhaExtrato {
@@ -62,12 +62,9 @@ export class LinhaExtrato {
   @Column({ type: 'varchar', length: 60, nullable: true })
   documento: string | null;
 
-  @Column({ name: 'movimentacao_id', type: 'uuid', nullable: true })
-  movimentacaoId: string | null;
-
-  @ManyToOne(() => MovimentacaoBancaria, { onDelete: 'SET NULL' })
-  @JoinColumn({ name: 'movimentacao_id', foreignKeyConstraintName: 'FK_linhas_extrato_movimentacao' })
-  movimentacao: MovimentacaoBancaria | null;
+  /** Movimentações do sistema que explicam a linha; a ligação fica em movimentacoes_bancarias.linha_extrato_id. */
+  @OneToMany(() => MovimentacaoBancaria, (mov) => mov.linhaExtrato)
+  movimentacoes: MovimentacaoBancaria[];
 
   /** Linha que não precisa de lançamento no sistema (ex.: aplicação e resgate automáticos que se anulam). */
   @Column({ default: false })

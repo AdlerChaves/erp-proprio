@@ -296,50 +296,56 @@ export abstract class ContasFinanceirasService<T extends ContaFinanceira> {
    * A conta fica PARCIAL enquanto houver saldo e PAGA quando ele zera.
    */
   async registrarBaixa(empresaId: string, id: string, dto: BaixaDto) {
-    const contaBancaria = await this.contasBancarias.findAtiva(empresaId, dto.contaBancariaId);
-
-    await this.dataSource.transaction(async (m) => {
-      const conta = await this.travar(m, empresaId, id);
-      if (conta.status !== StatusConta.ABERTA && conta.status !== StatusConta.PARCIAL) {
-        throw new BadRequestException(`Conta ${id} está ${conta.status} e não aceita baixas`);
-      }
-
-      const saldo = centavos(conta.valor) - (await this.principalBaixado(m, id));
-      const principal = dto.valor === undefined ? saldo : centavos(dto.valor);
-      if (principal > saldo) {
-        throw new BadRequestException(`O valor ${reais(principal)} excede o saldo em aberto de ${reais(saldo)}`);
-      }
-      const [juros, multa, desconto] = [dto.juros ?? 0, dto.multa ?? 0, dto.desconto ?? 0].map(centavos);
-      const total = principal + juros + multa - desconto;
-      if (total <= 0) throw new BadRequestException('O desconto não pode zerar o valor da baixa');
-
-      const data = dto.data ?? hoje();
-      const baixa = await m.save(
-        m.create(Baixa, {
-          empresaId,
-          [this.config.chaveBaixa]: id,
-          contaBancariaId: contaBancaria.id,
-          data,
-          valor: reais(principal),
-          juros: reais(juros),
-          multa: reais(multa),
-          desconto: reais(desconto),
-          valorTotal: reais(total),
-        }),
-      );
-      await this.movimentacoes.registrarBaixa(m, {
-        empresaId,
-        contaBancaria,
-        tipo: this.config.tipoMovimentacao,
-        valor: reais(total),
-        data,
-        descricao: `${this.config.verboBaixa}: ${conta.descricao}`,
-        origem: this.config.origem,
-        baixaId: baixa.id,
-      });
-      await this.atualizarStatus(m, id, principal === saldo ? StatusConta.PAGA : StatusConta.PARCIAL);
-    });
+    await this.dataSource.transaction((m) => this.registrarBaixaEm(m, empresaId, id, dto));
     return this.findOne(empresaId, id);
+  }
+
+  /**
+   * O mesmo que registrarBaixa, dentro de uma transação de quem chama (a conciliação baixa várias contas
+   * de uma vez: ou entram todas, ou nenhuma). Devolve a movimentação bancária criada.
+   */
+  async registrarBaixaEm(m: EntityManager, empresaId: string, id: string, dto: BaixaDto) {
+    const contaBancaria = await this.contasBancarias.findAtiva(empresaId, dto.contaBancariaId);
+    const conta = await this.travar(m, empresaId, id);
+    if (conta.status !== StatusConta.ABERTA && conta.status !== StatusConta.PARCIAL) {
+      throw new BadRequestException(`Conta ${id} está ${conta.status} e não aceita baixas`);
+    }
+
+    const saldo = centavos(conta.valor) - (await this.principalBaixado(m, id));
+    const principal = dto.valor === undefined ? saldo : centavos(dto.valor);
+    if (principal > saldo) {
+      throw new BadRequestException(`O valor ${reais(principal)} excede o saldo em aberto de ${reais(saldo)}`);
+    }
+    const [juros, multa, desconto] = [dto.juros ?? 0, dto.multa ?? 0, dto.desconto ?? 0].map(centavos);
+    const total = principal + juros + multa - desconto;
+    if (total <= 0) throw new BadRequestException('O desconto não pode zerar o valor da baixa');
+
+    const data = dto.data ?? hoje();
+    const baixa = await m.save(
+      m.create(Baixa, {
+        empresaId,
+        [this.config.chaveBaixa]: id,
+        contaBancariaId: contaBancaria.id,
+        data,
+        valor: reais(principal),
+        juros: reais(juros),
+        multa: reais(multa),
+        desconto: reais(desconto),
+        valorTotal: reais(total),
+      }),
+    );
+    const movimentacao = await this.movimentacoes.registrarBaixa(m, {
+      empresaId,
+      contaBancaria,
+      tipo: this.config.tipoMovimentacao,
+      valor: reais(total),
+      data,
+      descricao: `${this.config.verboBaixa}: ${conta.descricao}`,
+      origem: this.config.origem,
+      baixaId: baixa.id,
+    });
+    await this.atualizarStatus(m, id, principal === saldo ? StatusConta.PAGA : StatusConta.PARCIAL);
+    return movimentacao;
   }
 
   /** Desfaz uma baixa e sua movimentação; a conta volta a PARCIAL ou ABERTA. */

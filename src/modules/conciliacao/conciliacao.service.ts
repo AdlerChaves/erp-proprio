@@ -8,10 +8,11 @@ import { ContasPagarService } from '../contas-pagar/contas-pagar.service';
 import { ContaReceber } from '../contas-receber/conta-receber.entity';
 import { ContasReceberService } from '../contas-receber/contas-receber.service';
 import { ContasBancariasService } from '../contas-bancarias/contas-bancarias.service';
+import { BaixaDto } from '../financeiro/dto/baixa.dto';
 import { StatusConta } from '../financeiro/status-conta.enum';
 import { MovimentacaoBancaria, TipoMovimentacao } from '../movimentacoes/movimentacao-bancaria.entity';
 import { MovimentacoesService } from '../movimentacoes/movimentacoes.service';
-import { BaixarContaDto, ConciliarLinhaDto, LancarAvulsaDto } from './dto/acoes-linha.dto';
+import { BaixarContaDto, BaixarContasDto, ConciliarLinhaDto, LancarAvulsaDto } from './dto/acoes-linha.dto';
 import { FiltroConciliacaoDto } from './dto/filtro-conciliacao.dto';
 import { ImportarOfxDto } from './dto/importar-ofx.dto';
 import { ImportacaoExtrato } from './importacao-extrato.entity';
@@ -33,7 +34,11 @@ const somarDias = (data: string, dias: number) => {
 const distancia = (a: string, b: string) => Math.abs(Date.parse(a) - Date.parse(b)) / 86_400_000;
 
 type Status = 'PENDENTE' | 'CONCILIADA' | 'IGNORADA';
-const statusDe = (l: LinhaExtrato): Status => (l.movimentacaoId ? 'CONCILIADA' : l.ignorada ? 'IGNORADA' : 'PENDENTE');
+/** Centavos da linha que ainda não têm movimentação no sistema (precisa das movimentações carregadas). */
+const restanteDe = (l: LinhaExtrato) => centavos(l.valor) - (l.movimentacoes ?? []).reduce((s, mov) => s + centavos(mov.valor), 0);
+const statusDe = (l: LinhaExtrato): Status =>
+  l.ignorada ? 'IGNORADA' : l.movimentacoes?.length && restanteDe(l) === 0 ? 'CONCILIADA' : 'PENDENTE';
+const moeda = (c: number) => reais(c).toLocaleString('pt-BR', { style: 'currency', currency: 'BRL' });
 
 @Injectable()
 export class ConciliacaoService {
@@ -131,14 +136,18 @@ export class ConciliacaoService {
   async conciliarAutomaticamente(empresaId: string, contaBancariaId: string) {
     await this.contasBancarias.findOne(empresaId, contaBancariaId);
     return this.dataSource.transaction(async (m) => {
-      const pendentes = await m.find(LinhaExtrato, {
-        where: { empresaId, contaBancariaId, movimentacaoId: IsNull(), ignorada: false },
-        order: { data: 'ASC' },
-      });
+      const pendentes = (
+        await m.find(LinhaExtrato, {
+          where: { empresaId, contaBancariaId, ignorada: false },
+          relations: { movimentacoes: true },
+          order: { data: 'ASC' },
+        })
+      ).filter((l) => l.movimentacoes.length === 0);
       if (pendentes.length === 0) return 0;
       const datas = pendentes.map((l) => l.data).sort();
       const livres = await this.movimentacoesLivres(empresaId, contaBancariaId, somarDias(datas[0], -DIAS_AUTOMATICA), somarDias(datas.at(-1)!, DIAS_AUTOMATICA));
       const usadas = new Set<string>();
+      const ligadas = new Set<string>();
       let conciliadas = 0;
       for (const linha of pendentes) {
         const candidatas = livres.filter(
@@ -153,15 +162,15 @@ export class ConciliacaoService {
         const disputada = pendentes.some(
           (outra) =>
             outra.id !== linha.id &&
-            !outra.movimentacaoId &&
+            !ligadas.has(outra.id) &&
             outra.tipo === linha.tipo &&
             centavos(outra.valor) === centavos(linha.valor) &&
             distancia(outra.data, candidatas[0].data) <= DIAS_AUTOMATICA,
         );
         if (disputada) continue;
         usadas.add(candidatas[0].id);
-        linha.movimentacaoId = candidatas[0].id;
-        await m.update(LinhaExtrato, linha.id, { movimentacaoId: candidatas[0].id });
+        ligadas.add(linha.id);
+        await m.update(MovimentacaoBancaria, candidatas[0].id, { linhaExtratoId: linha.id });
         conciliadas++;
       }
       return conciliadas;
@@ -177,7 +186,7 @@ export class ConciliacaoService {
 
     const linhas = await this.linhas.find({
       where: { empresaId, contaBancariaId: conta.id, data: Between(de, ate) },
-      relations: { movimentacao: true },
+      relations: { movimentacoes: true },
       order: { data: 'ASC', valor: 'ASC' },
     });
     const pendentes = linhas.filter((l) => statusDe(l) === 'PENDENTE');
@@ -186,18 +195,19 @@ export class ConciliacaoService {
 
     const comSugestoes = linhas.map((l) => {
       const status = statusDe(l);
-      if (status !== 'PENDENTE') return { ...l, status, sugestoes: [], contasSugeridas: [] };
+      const restante = restanteDe(l);
+      if (status !== 'PENDENTE') return { ...l, status, restante: reais(restante), sugestoes: [], contasSugeridas: [] };
       const sugestoes = livres
-        .filter((mov) => mov.tipo === l.tipo && centavos(mov.valor) === centavos(l.valor) && distancia(mov.data, l.data) <= DIAS_SUGESTAO)
+        .filter((mov) => mov.tipo === l.tipo && centavos(mov.valor) === restante && distancia(mov.data, l.data) <= DIAS_SUGESTAO)
         .sort((x, y) => distancia(x.data, l.data) - distancia(y.data, l.data))
         .slice(0, 5);
       const abertas = l.tipo === TipoMovimentacao.ENTRADA ? contasAbertas.receber : contasAbertas.pagar;
       const contasSugeridas = abertas
-        .filter((c) => c.saldo === centavos(l.valor) && distancia(c.dataVencimento, l.data) <= DIAS_CONTAS)
+        .filter((c) => c.saldo === restante && distancia(c.dataVencimento, l.data) <= DIAS_CONTAS)
         .sort((x, y) => distancia(x.dataVencimento, l.data) - distancia(y.dataVencimento, l.data))
         .slice(0, 5)
         .map((c) => ({ ...c, saldo: reais(c.saldo) }));
-      return { ...l, status, sugestoes, contasSugeridas };
+      return { ...l, status, restante: reais(restante), sugestoes, contasSugeridas };
     });
 
     // Movimentações do período que nenhuma linha do banco explica (lançadas no sistema, mas não vistas no extrato).
@@ -237,86 +247,127 @@ export class ConciliacaoService {
     const mov = await this.movimentacoes.findOneBy({ id: dto.movimentacaoId, empresaId });
     if (!mov) throw new NotFoundException(`Movimentação ${dto.movimentacaoId} não encontrada`);
     if (mov.contaBancariaId !== linha.contaBancariaId) throw new BadRequestException('A movimentação é de outra conta bancária');
-    if (mov.tipo !== linha.tipo || centavos(mov.valor) !== centavos(linha.valor)) {
-      throw new BadRequestException('A movimentação precisa ter o mesmo valor e o mesmo sentido (entrada ou saída) da linha do banco');
+    if (mov.tipo !== linha.tipo || centavos(mov.valor) !== restanteDe(linha)) {
+      throw new BadRequestException(
+        `A movimentação precisa ter o mesmo sentido (entrada ou saída) da linha do banco e o valor que falta conciliar (${moeda(restanteDe(linha))})`,
+      );
     }
-    if (await this.linhas.existsBy({ movimentacaoId: mov.id })) {
-      throw new ConflictException('Esta movimentação já está conciliada com outra linha do extrato');
-    }
-    await this.linhas.update(linha.id, { movimentacaoId: mov.id });
+    if (mov.linhaExtratoId) throw new ConflictException('Esta movimentação já está conciliada com outra linha do extrato');
+    await this.movimentacoes.update(mov.id, { linhaExtratoId: linha.id });
     return this.findOne(empresaId, id);
   }
 
+  /** Desfaz a conciliação (todas as movimentações da linha) ou o "ignorar"; as movimentações continuam existindo. */
   async desfazer(empresaId: string, id: string) {
     const linha = await this.findLinha(empresaId, id);
-    await this.linhas.update(linha.id, { movimentacaoId: null, ignorada: false });
+    await this.dataSource.transaction(async (m) => {
+      await m.update(MovimentacaoBancaria, { linhaExtratoId: linha.id }, { linhaExtratoId: null });
+      await m.update(LinhaExtrato, linha.id, { ignorada: false });
+    });
     return this.findOne(empresaId, id);
   }
 
   async ignorar(empresaId: string, id: string) {
     const linha = await this.pendente(empresaId, id);
+    if (linha.movimentacoes.length) throw new BadRequestException('A linha já tem parte conciliada; desfaça antes de ignorar');
     await this.linhas.update(linha.id, { ignorada: true });
     return this.findOne(empresaId, id);
   }
 
-  /** Lança a linha como movimentação avulsa (tarifa, rendimento, ajuste) e concilia. */
+  /** Lança o que falta da linha como movimentação avulsa (tarifa, rendimento, ajuste) e concilia. */
   async lancarAvulsa(empresaId: string, id: string, dto: LancarAvulsaDto) {
     const linha = await this.pendente(empresaId, id);
     const mov = await this.movimentacoesService.criarAvulsa(empresaId, {
       contaBancariaId: linha.contaBancariaId,
       tipo: linha.tipo,
-      valor: linha.valor,
+      valor: reais(restanteDe(linha)),
       data: linha.data,
       descricao: dto.descricao?.trim() || linha.descricao,
       planoContaId: dto.planoContaId,
       centroCustoId: dto.centroCustoId,
     });
-    await this.linhas.update(linha.id, { movimentacaoId: mov.id });
+    await this.movimentacoes.update(mov.id, { linhaExtratoId: linha.id });
     return this.findOne(empresaId, id);
   }
 
-  /** Dá baixa numa conta a receber (entrada) ou a pagar (saída) com o valor e a data da linha, e concilia. */
+  /** Dá baixa numa conta a receber (entrada) ou a pagar (saída) com o que falta da linha e a data dela, e concilia. */
   async baixarConta(empresaId: string, id: string, dto: BaixarContaDto) {
     const linha = await this.pendente(empresaId, id);
+    return this.baixarContas(empresaId, id, {
+      contas: [{ contaId: dto.contaId, valor: reais(restanteDe(linha)), quitarComDesconto: dto.quitarComDesconto, multa: dto.multa }],
+    });
+  }
+
+  /**
+   * Dá baixa em várias contas com uma só linha do banco (cliente que paga vários serviços numa transferência).
+   * Cada conta recebe a sua parte: acima do saldo vira juros (e a multa informada); abaixo, pagamento parcial,
+   * ou desconto se quitarComDesconto. As partes somam o que falta da linha, e ou entram todas, ou nenhuma.
+   */
+  async baixarContas(empresaId: string, id: string, dto: BaixarContasDto) {
+    const linha = await this.pendente(empresaId, id);
+    const ids = dto.contas.map((c) => c.contaId);
+    if (new Set(ids).size !== ids.length) throw new BadRequestException('A mesma conta aparece mais de uma vez');
+    const soma = dto.contas.reduce((s, c) => s + centavos(c.valor), 0);
+    if (soma !== restanteDe(linha)) {
+      throw new BadRequestException(`As contas somam ${moeda(soma)}, mas a linha do banco tem ${moeda(restanteDe(linha))} a conciliar`);
+    }
+
     const entrada = linha.tipo === TipoMovimentacao.ENTRADA;
     const servico = entrada ? this.contasReceber : this.contasPagar;
-    const conta = await servico.findOne(empresaId, dto.contaId);
-    if (conta.status !== StatusConta.ABERTA && conta.status !== StatusConta.PARCIAL) {
-      throw new BadRequestException(`A conta "${conta.descricao}" está ${conta.status} e não aceita pagamento`);
+    const baixas: { contaId: string; dto: BaixaDto }[] = [];
+    for (const item of dto.contas) {
+      const conta = await servico.findOne(empresaId, item.contaId);
+      if (conta.status !== StatusConta.ABERTA && conta.status !== StatusConta.PARCIAL) {
+        throw new BadRequestException(`A conta "${conta.descricao}" está ${conta.status} e não aceita pagamento`);
+      }
+      const recebido = centavos(item.valor);
+      const saldo = centavos(conta.saldo);
+      const multa = centavos(item.multa ?? 0);
+      let principal = recebido;
+      let juros = 0;
+      let desconto = 0;
+      if (recebido > saldo) {
+        // Mais que o saldo: a diferença é juros (e a multa informada).
+        principal = saldo;
+        if (multa > recebido - saldo) {
+          throw new BadRequestException(`Na conta "${conta.descricao}", a multa é maior que o valor acima do saldo`);
+        }
+        juros = recebido - saldo - multa;
+      } else if (item.quitarComDesconto && recebido < saldo) {
+        principal = saldo;
+        desconto = saldo - recebido;
+      }
+      baixas.push({
+        contaId: conta.id,
+        dto: {
+          contaBancariaId: linha.contaBancariaId,
+          data: linha.data,
+          valor: reais(principal),
+          juros: reais(juros),
+          multa: recebido > saldo ? reais(multa) : 0,
+          desconto: reais(desconto),
+        },
+      });
     }
-    const recebido = centavos(linha.valor);
-    const saldo = centavos(conta.saldo);
-    const multa = centavos(dto.multa ?? 0);
-    let principal = recebido;
-    let juros = 0;
-    let desconto = 0;
-    if (recebido > saldo) {
-      // O banco mostra mais que o saldo: a diferença é juros (e a multa informada).
-      principal = saldo;
-      if (multa > recebido - saldo) throw new BadRequestException('A multa é maior que a diferença entre o banco e o saldo da conta');
-      juros = recebido - saldo - multa;
-    } else if (dto.quitarComDesconto && recebido < saldo) {
-      principal = saldo;
-      desconto = saldo - recebido;
-    }
-    const atualizada = await servico.registrarBaixa(empresaId, conta.id, {
-      contaBancariaId: linha.contaBancariaId,
-      data: linha.data,
-      valor: reais(principal),
-      juros: reais(juros),
-      multa: recebido > saldo ? reais(multa) : 0,
-      desconto: reais(desconto),
+
+    await this.dataSource.transaction(async (m) => {
+      // Trava a linha e confere de novo o que falta: duas conciliações ao mesmo tempo não passam do valor do banco.
+      await m.findOne(LinhaExtrato, { where: { id: linha.id }, lock: { mode: 'pessimistic_write' } });
+      const ligadas = await m.find(MovimentacaoBancaria, { where: { linhaExtratoId: linha.id } });
+      if (centavos(linha.valor) - ligadas.reduce((s, mov) => s + centavos(mov.valor), 0) !== soma) {
+        throw new ConflictException('A linha do banco mudou enquanto você conciliava; atualize a tela e tente de novo');
+      }
+      for (const baixa of baixas) {
+        const mov = await servico.registrarBaixaEm(m, empresaId, baixa.contaId, baixa.dto);
+        await m.update(MovimentacaoBancaria, mov.id, { linhaExtratoId: linha.id });
+      }
     });
-    const baixa = atualizada.baixas.at(-1)!;
-    const mov = await this.movimentacoes.findOneByOrFail({ baixaId: baixa.id });
-    await this.linhas.update(linha.id, { movimentacaoId: mov.id });
     return this.findOne(empresaId, id);
   }
 
   async findOne(empresaId: string, id: string) {
-    const linha = await this.linhas.findOne({ where: { id, empresaId }, relations: { movimentacao: true } });
-    if (!linha) throw new NotFoundException(`Linha do extrato ${id} não encontrada`);
-    return { ...linha, status: statusDe(linha) };
+    const linha = await this.findLinha(empresaId, id);
+    return { ...linha, status: statusDe(linha), restante: reais(restanteDe(linha)) };
   }
 
   /** Movimentações da conta no período que ainda não estão ligadas a nenhuma linha do extrato. */
@@ -325,7 +376,7 @@ export class ConciliacaoService {
       .createQueryBuilder('m')
       .where('m.empresa_id = :empresaId AND m.conta_bancaria_id = :contaBancariaId', { empresaId, contaBancariaId })
       .andWhere('m.data BETWEEN :de AND :ate', { de, ate })
-      .andWhere('NOT EXISTS (SELECT 1 FROM linhas_extrato l WHERE l.movimentacao_id = m.id)')
+      .andWhere('m.linha_extrato_id IS NULL')
       .orderBy('m.data', 'ASC')
       .getMany();
   }
@@ -351,7 +402,7 @@ export class ConciliacaoService {
   }
 
   private async findLinha(empresaId: string, id: string) {
-    const linha = await this.linhas.findOneBy({ id, empresaId });
+    const linha = await this.linhas.findOne({ where: { id, empresaId }, relations: { movimentacoes: true } });
     if (!linha) throw new NotFoundException(`Linha do extrato ${id} não encontrada`);
     return linha;
   }

@@ -13,6 +13,7 @@ import { decimalTransformer } from '../../common/decimal.transformer';
 import { CentroCusto } from '../centros-custo/centro-custo.entity';
 import { ContaBancaria } from '../contas-bancarias/conta-bancaria.entity';
 import { Empresa } from '../empresas/empresa.entity';
+import type { LinhaExtrato } from '../conciliacao/linha-extrato.entity';
 import { Baixa } from '../financeiro/baixa.entity';
 import { PlanoConta } from '../plano-contas/plano-conta.entity';
 
@@ -39,6 +40,7 @@ export enum OrigemMovimentacao {
 @Index('IDX_movimentacoes_bancarias_empresa_data', ['empresaId', 'data'])
 @Index('UQ_movimentacoes_bancarias_baixa', ['baixaId'], { unique: true })
 @Index('IDX_movimentacoes_bancarias_transferencia', ['transferenciaId'])
+@Index('IDX_movimentacoes_bancarias_linha_extrato', ['linhaExtratoId'])
 @Index('IDX_movimentacoes_bancarias_plano_conta', ['planoContaId'])
 @Index('IDX_movimentacoes_bancarias_centro_custo', ['centroCustoId'])
 export class MovimentacaoBancaria {
@@ -82,6 +84,15 @@ export class MovimentacaoBancaria {
   @ManyToOne(() => Baixa, { onDelete: 'RESTRICT' })
   @JoinColumn({ name: 'baixa_id', foreignKeyConstraintName: 'FK_movimentacoes_bancarias_baixa' })
   baixa: Baixa | null;
+
+  /** Linha do extrato do banco que esta movimentação ajuda a explicar (conciliação); várias podem somar uma linha. */
+  @Column({ name: 'linha_extrato_id', type: 'uuid', nullable: true })
+  linhaExtratoId: string | null;
+
+  // Pelo nome da entidade: a linha do extrato importa este arquivo, e o import de volta seria circular.
+  @ManyToOne('LinhaExtrato', 'movimentacoes', { onDelete: 'SET NULL' })
+  @JoinColumn({ name: 'linha_extrato_id', foreignKeyConstraintName: 'FK_movimentacoes_bancarias_linha_extrato' })
+  linhaExtrato: LinhaExtrato | null;
 
   /** Igual nas duas pernas de uma mesma transferência. */
   @Column({ name: 'transferencia_id', type: 'uuid', nullable: true })
