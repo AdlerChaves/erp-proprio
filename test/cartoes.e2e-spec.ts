@@ -1,7 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { competenciaDaCompra, datasPadrao, diaNoMes, somarCompetencia } from '../src/modules/cartoes/calendario';
 import { Perfil } from '../src/modules/usuarios/perfil.enum';
-import { Acesso, adicionarUsuario, api, criarApp, criarContaBancaria, criarFornecedor, limparBanco, registrarEmpresa } from './helpers';
+import { Acesso, adicionarUsuario, api, criarApp, criarFornecedor, limparBanco, registrarEmpresa } from './helpers';
 
 describe('Calendário das faturas', () => {
   it('fecha no mês anterior quando o dia do fechamento é maior que o do vencimento', () => {
@@ -40,7 +40,12 @@ describe('Cartões de crédito', () => {
   beforeEach(async () => {
     await limparBanco(app);
     a = await registrarEmpresa(app);
-    banco = (await criarContaBancaria(app, a.token)).id;
+    // Saldo inicial fixo: os pagamentos destes testes têm datas fixas (nov/2026) e não podem cair antes dele.
+    banco = (
+      await api(app, a.token)
+        .post('/contas-bancarias', { nome: 'Caixa', tipo: 'CAIXA', saldoInicial: 0, dataSaldoInicial: '2026-01-01' })
+        .expect(201)
+    ).body.id;
     emissor = (await criarFornecedor(app, a.token)).id;
     const { body } = await api(app, a.token).get('/plano-contas').expect(200);
     plano = Object.fromEntries(body.map((c: { codigo: string; id: string }) => [c.codigo, c.id]));
