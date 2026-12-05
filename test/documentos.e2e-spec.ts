@@ -168,9 +168,9 @@ describe('Dados do documento em PDF', () => {
     ]);
     expect(d.grupos[0].itens[0].imagem).toBe(LOGO_PNG);
     expect(d).toMatchObject({ contagem: '3 itens', bruto: 'R$ 566,25', descontos: 'R$ 5,00', total: 'R$ 561,25' });
-    expect(d.escopoServico).toEqual({ valor: 'Material e mão de obra', detalhe: 'Material incluso no valor' });
+    expect(d.escopoServico).toEqual({ valor: 'Material e mão de obra inclusos', detalhe: null });
     expect(d.cartao).not.toBeNull();
-    expect(dadosVenda({ ...venda, escopoServico: 'MAO_DE_OBRA' }, EMPRESA, '').escopoServico?.valor).toBe('Somente mão de obra');
+    expect(dadosVenda({ ...venda, escopoServico: 'MAO_DE_OBRA' }, EMPRESA, '').escopoServico).toEqual({ valor: 'Orçamento referente a mão de obra do serviço', detalhe: 'Material não incluso' });
 
     // Sem a tabela do cartão, a forma de pagamento volta a ser a condição combinada.
     const semParcelamento = dadosVenda({ ...venda, parcelas: 1, primeiroVencimento: null, exibirParcelamento: false }, EMPRESA, '');

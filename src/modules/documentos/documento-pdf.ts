@@ -100,7 +100,7 @@ export interface DadosDocumento {
   garantia: string | null;
   condicoes: string | null;
   /** O que o serviço cobre (só mão de obra ou material incluso), nas condições gerais. */
-  escopoServico: { valor: string; detalhe: string } | null;
+  escopoServico: { valor: string; detalhe: string | null } | null;
   observacoes: string | null;
   geradoEm: string;
 }

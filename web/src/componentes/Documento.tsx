@@ -120,7 +120,6 @@ export function FormDocumento({
   const opcoesProdutos = catalogo.map((p) => ({ value: p.id, label: `${p.codigo} · ${p.descricao}` }));
   const produtoDe = (id: string | null) => catalogo.find((p) => p.id === id);
   const total = form.values.itens.reduce((s, l) => s + totalDaLinha(l), 0) / 100;
-  const temServico = form.values.itens.some((l) => produtoDe(l.produtoId)?.tipo === 'SERVICO');
 
   const salvar = useMutation({
     mutationFn: ({ valores, status }: { valores: typeof form.values; status?: 'ORCAMENTO' | 'PEDIDO' }) => {
@@ -140,8 +139,7 @@ export function FormDocumento({
         centroCustoId: valores.centroCustoId,
         observacoes: valores.observacoes.trim() || null,
         ...(config.nome === 'venda' && {
-          // Sem serviço na venda, não há escopo a informar.
-          escopoServico: temServico ? valores.escopoServico : null,
+          escopoServico: valores.escopoServico,
           exibirParcelamento: valores.exibirParcelamento,
         }),
       };
@@ -327,7 +325,7 @@ export function FormDocumento({
         </Text>
       )}
       <Textarea label="Observações" autosize minRows={1} maxRows={4} maxLength={500} {...form.getInputProps('observacoes')} />
-      {config.nome === 'venda' && (empresa.data?.proposta.simularCartao || temServico) && (
+      {config.nome === 'venda' && (
         <Paper withBorder p="sm">
           <Text size="sm" fw={500} mb="xs">
             No orçamento em PDF
@@ -339,22 +337,21 @@ export function FormDocumento({
                 {...form.getInputProps('exibirParcelamento', { type: 'checkbox' })}
               />
             )}
-            {/* O escopo marcado aparece nas condições gerais do PDF. */}
-            {temServico &&
-              (
-                [
-                  ['MAO_DE_OBRA', 'Serviço somente de mão de obra (material não incluso)'],
-                  ['MATERIAL_INCLUSO', 'Material com mão de obra inclusa'],
-                ] as const
-              ).map(([escopo, rotulo]) => (
-                <Checkbox
-                  key={escopo}
-                  label={rotulo}
-                  checked={form.values.escopoServico === escopo}
-                  // Um exclui o outro; desmarcar deixa o escopo sem informar.
-                  onChange={(e) => form.setFieldValue('escopoServico', e.currentTarget.checked ? escopo : null)}
-                />
-              ))}
+            {/* O escopo marcado aparece nas condições gerais do PDF; vale para qualquer venda, com ou sem item de serviço. */}
+            {(
+              [
+                ['MAO_DE_OBRA', 'Orçamento referente a mão de obra do serviço (Material não incluso)'],
+                ['MATERIAL_INCLUSO', 'Material e mão de obra inclusos'],
+              ] as const
+            ).map(([escopo, rotulo]) => (
+              <Checkbox
+                key={escopo}
+                label={rotulo}
+                checked={form.values.escopoServico === escopo}
+                // Um exclui o outro; desmarcar deixa o escopo sem informar.
+                onChange={(e) => form.setFieldValue('escopoServico', e.currentTarget.checked ? escopo : null)}
+              />
+            ))}
           </Stack>
         </Paper>
       )}

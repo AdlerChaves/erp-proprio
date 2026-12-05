@@ -206,8 +206,8 @@ function itens(doc: Documento, comDesconto: boolean) {
 
 /** Uma linha nas condições gerais sobre o que o serviço cobre. */
 const ESCOPOS: Record<string, DadosDocumento['escopoServico']> = {
-  MAO_DE_OBRA: { valor: 'Somente mão de obra', detalhe: 'Material não incluso no valor' },
-  MATERIAL_INCLUSO: { valor: 'Material e mão de obra', detalhe: 'Material incluso no valor' },
+  MAO_DE_OBRA: { valor: 'Orçamento referente a mão de obra do serviço', detalhe: 'Material não incluso' },
+  MATERIAL_INCLUSO: { valor: 'Material e mão de obra inclusos', detalhe: null },
 };
 
 function linhasCartao(total: number, config: ConfigProposta): { linhas: LinhaCartao[]; resumo: string } {
